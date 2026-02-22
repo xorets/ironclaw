@@ -427,7 +427,7 @@ impl Guest for TelegramChannel {
         // - timeout: Long polling timeout in seconds (Telegram recommends 30+)
         // - allowed_updates: Only get message updates
         let url = format!(
-            "https://api.telegram.org/bot{{TELEGRAM_BOT_TOKEN}}/getUpdates?offset={}&timeout=30&allowed_updates=[\"message\",\"edited_message\"]",
+            "https://api.telegram.org/bot{{TELEGRAM_BOT_TOKEN}}/getUpdates?offset={}&timeout=20&allowed_updates=[\"message\",\"edited_message\"]",
             offset
         );
 
@@ -435,7 +435,7 @@ impl Guest for TelegramChannel {
 
         // 35s HTTP timeout outlives Telegram's 30s server-side long-poll
         let result =
-            channel_host::http_request("GET", &url, &headers.to_string(), None, Some(35_000));
+            channel_host::http_request("GET", &url, &headers.to_string(), None, Some(25_000));
 
         match result {
             Ok(response) => {
