@@ -313,6 +313,58 @@ fn convert_tool_choice(choice: Option<&str>) -> Option<RigToolChoice> {
     }
 }
 
+/// Parse markdown-embedded tool call blocks from model text output.
+///
+/// Some models (e.g. `orieg/gemma3-tools:4b`) embed tool calls as fenced code
+/// blocks instead of returning them in the `tool_calls` JSON field:
+///
+/// ```text
+/// ```tool_call>
+/// {"name": "my_tool", "arguments": {"key": "val"}}
+/// ```
+/// ```
+///
+/// Both `` ```tool_call> `` and `` ```tool_call\n `` markers are handled.
+/// Malformed blocks are logged and skipped; valid blocks are stripped from
+/// the returned text.
+fn parse_markdown_tool_calls(text: &str, seed: usize) -> (String, Vec<IronToolCall>) {
+    use regex::Regex;
+
+    static PATTERN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = PATTERN.get_or_init(|| {
+        Regex::new(r"```tool_call>?\s*\n([\s\S]*?)\n```").expect("valid regex")
+    });
+
+    let mut tool_calls: Vec<IronToolCall> = Vec::new();
+    let mut tc_index = seed;
+
+    let cleaned = re.replace_all(text, |caps: &regex::Captures| {
+        let json_body = caps[1].trim();
+        match serde_json::from_str::<serde_json::Map<String, JsonValue>>(json_body) {
+            Ok(map) => {
+                let name = map.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let arguments = map
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or(JsonValue::Object(serde_json::Map::new()));
+                if !name.is_empty() {
+                    let id = format!("generated_tool_call_{tc_index}");
+                    tc_index += 1;
+                    tool_calls.push(IronToolCall { id, name, arguments });
+                } else {
+                    tracing::warn!("Markdown tool call block missing 'name' field, skipping");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, body = %json_body, "Failed to parse markdown tool call block, skipping");
+            }
+        }
+        ""
+    });
+
+    (cleaned.trim().to_string(), tool_calls)
+}
+
 /// Extract text and tool calls from a rig-core completion response.
 fn extract_response(
     choice: &OneOrMany<AssistantContent>,
@@ -340,10 +392,24 @@ fn extract_response(
         }
     }
 
-    let text = if text_parts.is_empty() {
+    let raw_text = text_parts.join("");
+
+    // If no native tool calls were returned, check for markdown-embedded blocks.
+    let (text, markdown_tool_calls) = if tool_calls.is_empty() && !raw_text.is_empty() {
+        let (cleaned, parsed) = parse_markdown_tool_calls(&raw_text, 0);
+        (cleaned, parsed)
+    } else {
+        (raw_text, vec![])
+    };
+
+    tool_calls.extend(markdown_tool_calls);
+
+    let text = if text.trim().is_empty() && !tool_calls.is_empty() {
+        None
+    } else if text.is_empty() {
         None
     } else {
-        Some(text_parts.join(""))
+        Some(text)
     };
 
     let finish = if !tool_calls.is_empty() {
@@ -868,5 +934,65 @@ mod tests {
     fn test_normalize_tool_name_unknown_passthrough() {
         let known = HashSet::from(["echo".to_string()]);
         assert_eq!(normalize_tool_name("other_tool", &known), "other_tool");
+    }
+
+    // -- parse_markdown_tool_calls tests --
+
+    #[test]
+    fn test_parse_markdown_tool_calls_basic() {
+        let text = "```tool_call>\n{\"name\": \"my_tool\", \"arguments\": {\"key\": \"val\"}}\n```";
+        let (cleaned, calls) = parse_markdown_tool_calls(text, 0);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "my_tool");
+        assert_eq!(calls[0].arguments["key"], "val");
+        assert_eq!(cleaned, "");
+    }
+
+    #[test]
+    fn test_parse_markdown_tool_calls_without_arrow() {
+        let text = "```tool_call\n{\"name\": \"other_tool\", \"arguments\": {}}\n```";
+        let (cleaned, calls) = parse_markdown_tool_calls(text, 0);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "other_tool");
+        assert_eq!(cleaned, "");
+    }
+
+    #[test]
+    fn test_parse_markdown_tool_calls_with_surrounding_text() {
+        let text = "Sure, I'll help.\n```tool_call>\n{\"name\": \"get_time\", \"arguments\": {}}\n```\nDone.";
+        let (cleaned, calls) = parse_markdown_tool_calls(text, 0);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_time");
+        assert!(!cleaned.contains("```tool_call"), "block should be stripped from text");
+    }
+
+    #[test]
+    fn test_parse_markdown_tool_calls_id_generated_with_seed() {
+        let text = "```tool_call>\n{\"name\": \"tool_a\", \"arguments\": {}}\n```";
+        let (_, calls) = parse_markdown_tool_calls(text, 5);
+        assert_eq!(calls[0].id, "generated_tool_call_5");
+    }
+
+    #[test]
+    fn test_parse_markdown_tool_calls_missing_arguments_defaults_to_empty_object() {
+        let text = "```tool_call>\n{\"name\": \"tool_no_args\"}\n```";
+        let (_, calls) = parse_markdown_tool_calls(text, 0);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments, serde_json::json!({}));
+    }
+
+    #[test]
+    fn test_parse_markdown_tool_calls_invalid_json_skipped() {
+        let text = "```tool_call>\nnot json\n```";
+        let (_, calls) = parse_markdown_tool_calls(text, 0);
+        assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn test_parse_markdown_tool_calls_no_blocks_passthrough() {
+        let text = "Hello, I have no tool calls here.";
+        let (cleaned, calls) = parse_markdown_tool_calls(text, 0);
+        assert_eq!(cleaned, text);
+        assert!(calls.is_empty());
     }
 }
